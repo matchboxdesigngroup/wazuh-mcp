@@ -59,13 +59,19 @@ reinforce each other.
 
 **stdio** (default) for a local client — no token, no network surface.
 
-**streamable HTTP** for remote clients, authenticated with a bearer token:
+**streamable HTTP** for remote clients. Users sign in from their MCP client
+with a link emailed to their work address (see
+[OAuth 2.1 sign-in](#oauth-21-sign-in-with-an-emailed-link) below):
 
 ```bash
 WAZUH_TRANSPORT=http WAZUH_PUBLIC_URL=https://wazuh.example.com/mcp \
-WAZUH_AUTH_TOKENS=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))') \
+WAZUH_AUTH_MODE=oauth WAZUH_ALLOWED_EMAIL_DOMAINS=example.com \
+WAZUH_MAIL_FROM=wazuh-mcp@example.com WAZUH_SMTP_HOST=smtp.example.com \
 uv run wazuh-mcp
 ```
+
+For local development, `WAZUH_MAIL_BACKEND=log` writes the links to the log
+instead of emailing them.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -75,11 +81,13 @@ uv run wazuh-mcp
 | `WAZUH_HTTP_PATH` | `/mcp` | URL path to serve on |
 | `WAZUH_PUBLIC_URL` | — | Required for `http`; the URL clients reach |
 | `WAZUH_ISSUER_URL` | `public_url` | Advertised as `authorization_servers` in the resource metadata |
-| `WAZUH_AUTH_TOKENS` | — | Required for `http`; comma-separated to rotate |
+| `WAZUH_AUTH_TOKENS` | — | Static bearer tokens, comma-separated to rotate. Required in `static` mode; optional break-glass in `oauth` |
 | `WAZUH_ALLOWED_HOSTS` | from `public_url` | Accepted `Host` values |
 
-The HTTP transport **fails closed**: it will not start without a token of at
-least 32 characters, or without `WAZUH_PUBLIC_URL`. Requests arrive as
+The HTTP transport **fails closed**: it will not start without
+`WAZUH_PUBLIC_URL`; in `oauth` mode without an allowed email domain and mail
+settings; in `static` mode without a token of at least 32 characters. Any
+configured token must be at least 32 characters. Requests arrive as
 `Authorization: Bearer <token>`; anything else gets a 401 carrying the
 protected-resource metadata URL. DNS-rebinding protection is on, so the `Host`
 header must appear in the allowlist — a forged one gets 421.
