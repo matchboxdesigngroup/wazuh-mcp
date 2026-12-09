@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from mcp.server.auth.middleware.auth_context import get_access_token
+
 from .clients import IndexerClient, ManagerClient
 from .config import Settings, load_settings
 from .errors import WriteDisabledError
@@ -54,6 +56,17 @@ class WazuhContext:
         """Gate state-changing tools behind WAZUH_ALLOW_WRITE."""
         if not self.settings.allow_write:
             raise WriteDisabledError(action)
+        allowed = self.settings.write_user_list
+        if allowed:
+            # Only OAuth tokens carry a subject. stdio has no token and static
+            # tokens are operator-issued, so neither is narrowed here.
+            token = get_access_token()
+            subject = (token.subject or "").lower() if token else ""
+            if subject and subject not in allowed:
+                raise WriteDisabledError(
+                    action,
+                    reason=f"{token.subject} is not in WAZUH_WRITE_USERS.",
+                )
 
     def clamp(self, limit: int | None, default: int = 50) -> int:
         """Keep result counts inside the configured ceiling."""

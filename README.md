@@ -59,13 +59,19 @@ reinforce each other.
 
 **stdio** (default) for a local client — no token, no network surface.
 
-**streamable HTTP** for remote clients, authenticated with a bearer token:
+**streamable HTTP** for remote clients. Users sign in from their MCP client
+with a link emailed to their work address (see
+[OAuth 2.1 sign-in](#oauth-21-sign-in-with-an-emailed-link) below):
 
 ```bash
 WAZUH_TRANSPORT=http WAZUH_PUBLIC_URL=https://wazuh.example.com/mcp \
-WAZUH_AUTH_TOKENS=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))') \
+WAZUH_AUTH_MODE=oauth WAZUH_ALLOWED_EMAIL_DOMAINS=example.com \
+WAZUH_MAIL_FROM=wazuh-mcp@example.com WAZUH_SMTP_HOST=smtp.example.com \
 uv run wazuh-mcp
 ```
+
+For local development, `WAZUH_MAIL_BACKEND=log` writes the links to the log
+instead of emailing them.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -75,22 +81,71 @@ uv run wazuh-mcp
 | `WAZUH_HTTP_PATH` | `/mcp` | URL path to serve on |
 | `WAZUH_PUBLIC_URL` | — | Required for `http`; the URL clients reach |
 | `WAZUH_ISSUER_URL` | `public_url` | Advertised as `authorization_servers` in the resource metadata |
-| `WAZUH_AUTH_TOKENS` | — | Required for `http`; comma-separated to rotate |
+| `WAZUH_AUTH_TOKENS` | — | Static bearer tokens, comma-separated to rotate. Required in `static` mode; optional break-glass in `oauth` |
 | `WAZUH_ALLOWED_HOSTS` | from `public_url` | Accepted `Host` values |
 
-The HTTP transport **fails closed**: it will not start without a token of at
-least 32 characters, or without `WAZUH_PUBLIC_URL`. Requests arrive as
+The HTTP transport **fails closed**: it will not start without
+`WAZUH_PUBLIC_URL`; in `oauth` mode without an allowed email domain and mail
+settings; in `static` mode without a token of at least 32 characters. Any
+configured token must be at least 32 characters. Requests arrive as
 `Authorization: Bearer <token>`; anything else gets a 401 carrying the
 protected-resource metadata URL. DNS-rebinding protection is on, so the `Host`
 header must appear in the allowlist — a forged one gets 421.
 
-Public (unauthenticated) paths are exactly the RFC 9728 metadata at
-`/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`.
-This server is not an OAuth authorization server: clients must send the static
+In the default `static` mode, public (unauthenticated) paths are exactly the
+RFC 9728 metadata at `/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-protected-resource/mcp`, and clients must send the static
 token themselves (e.g. `npx mcp-remote <url> --header "Authorization: Bearer $TOKEN"`).
 A bare `GET /mcp` with a valid token but no `Mcp-Session-Id` returns 400 — that is
 the SDK's stateful Streamable HTTP behaviour (GET is only for resuming a session's
 SSE stream), not a bug. Without a token it returns 401.
+
+### OAuth 2.1 sign-in with an emailed link
+
+With `WAZUH_AUTH_MODE=oauth` the server is also its own OAuth 2.1
+authorization server, so Claude, Claude Code and other MCP clients can connect
+with just the URL. The client opens a browser, the user enters their work
+email, and a one-time link sent to that address completes the sign-in.
+
+```
+client ──/register, /authorize (PKCE S256)──▶ /login ──email──▶ user's inbox
+     ◀──── code ──── POST /login/verify ◀── "Allow" ◀── link opened in same browser
+client ──/token (code + verifier)──▶ access token (1 h) + refresh token (30 d, rotated)
+```
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WAZUH_AUTH_MODE` | `static` | `static` or `oauth` |
+| `WAZUH_ALLOWED_EMAIL_DOMAINS` | — | Required for `oauth`; comma-separated, exact match |
+| `WAZUH_WRITE_USERS` | — | If set, only these emails may use write tools |
+| `WAZUH_MAIL_FROM`, `WAZUH_SMTP_HOST` | — | Required for `oauth` with the `smtp` backend |
+| `WAZUH_SMTP_PORT` / `_USER` / `_PASSWORD` / `_SECURITY` | `587` / — / — / `starttls` | SMTP submission |
+| `WAZUH_MAIL_BACKEND` | `smtp` | `log` writes links to the log — development only |
+| `WAZUH_OAUTH_DB_PATH` | `/var/lib/wazuh-mcp/oauth.sqlite3` | Clients, sign-ins and tokens (hashed) |
+| `WAZUH_OAUTH_REDIRECT_HOSTS` | `claude.ai,claude.com` | Hosts an https redirect URI may use; loopback is always allowed |
+| `WAZUH_ACCESS_TOKEN_TTL` / `WAZUH_REFRESH_TOKEN_TTL` / `WAZUH_MAGIC_LINK_TTL` | `3600` / `2592000` / `600` | Seconds |
+
+The issuer is the origin of `WAZUH_PUBLIC_URL`; the endpoints are `/authorize`,
+`/token`, `/register`, `/revoke`, `/login` and
+`/.well-known/oauth-authorization-server`. Static tokens in `WAZUH_AUTH_TOKENS`
+keep working alongside OAuth as a break-glass path.
+
+Security properties:
+
+- **PKCE S256 only**, enforced by the MCP SDK. Codes last 5 minutes and work
+  once; a replayed code revokes every token issued from it.
+- **The link must be opened in the browser that started the sign-in.** Anyone
+  can register a client, so an attacker could start a flow with your address
+  and wait for you to click; a per-sign-in cookie makes that click useless
+  anywhere else. Opening the link only shows an Allow page — mail scanners that
+  prefetch links do not use it up.
+- **Redirect URIs are restricted** to https on `WAZUH_OAUTH_REDIRECT_HOSTS` or
+  http loopback, checked at registration.
+- **Refresh tokens rotate**; presenting a spent one revokes the whole grant.
+- Tokens are opaque and only their SHA-256 digests are stored. Access tokens
+  are bound to this resource (RFC 8707) and carry the user's email, which is
+  logged at sign-in and drives `WAZUH_WRITE_USERS`.
+- Link requests are rate-limited per email (5 / 15 min) and per IP (20 / 15 min).
 
 Terminate TLS in front of it. A bearer token over plain HTTP is sent in clear
 text, and binding to anything other than loopback logs a warning saying so.

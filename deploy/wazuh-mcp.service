@@ -19,9 +19,14 @@ RestartSec=5s
 # Exit 2 is a configuration error; restarting cannot fix it.
 RestartPreventExitStatus=2
 
+# /var/lib/wazuh-mcp, owned by the service user and writable despite
+# ProtectSystem=strict. Holds the OAuth database (WAZUH_AUTH_MODE=oauth).
+StateDirectory=wazuh-mcp
+StateDirectoryMode=0700
+
 # --- Hardening -------------------------------------------------------------
-# The process reads two HTTP APIs on loopback and serves one port. It needs no
-# filesystem writes, no privileges and no raw sockets.
+# The process reads two HTTP APIs on loopback, sends mail over SMTP and serves
+# one port. Its only filesystem writes are to the StateDirectory above.
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
