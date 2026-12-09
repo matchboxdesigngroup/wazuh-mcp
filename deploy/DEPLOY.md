@@ -2,7 +2,8 @@
 
 The server runs on the Wazuh host itself and is published at
 `https://wazuh.matchbox.host/mcp` through the existing nginx TLS terminator.
-Clients authenticate with a bearer token.
+Clients authenticate with a bearer token, or by signing in with an emailed
+link once OAuth is enabled (step 6b).
 
 ```
 client ──TLS──> nginx :443 ──plain──> wazuh-mcp :8080 ──loopback──> Wazuh API :55000
@@ -107,6 +108,45 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST https://wazuh.matchbox.host/mcp
 
 Client support for remote MCP servers and custom headers varies; check what
 yours accepts. The endpoint is a standard streamable-HTTP MCP server.
+
+## 6b. Switch to OAuth sign-in (optional)
+
+With `WAZUH_AUTH_MODE=oauth`, clients connect with just the URL and users sign
+in with a link emailed to their @matchboxdesigngroup.com address.
+
+1. **Mail.** Fill in `WAZUH_MAIL_FROM` and `WAZUH_SMTP_*` in the env file. With
+   Google Workspace's SMTP relay (`smtp-relay.gmail.com:587`), allow this
+   host's public IP in Admin console → Apps → Gmail → Routing → SMTP relay
+   service, or create an app password and set `WAZUH_SMTP_USER`/`PASSWORD`.
+2. **Env.** Set `WAZUH_AUTH_MODE=oauth` and
+   `WAZUH_ALLOWED_EMAIL_DOMAINS=matchboxdesigngroup.com`. Leave
+   `WAZUH_ISSUER_URL` unset. Keep `WAZUH_AUTH_TOKENS` for now so existing
+   clients keep working.
+3. **Unit.** Re-copy `deploy/wazuh-mcp.service`: it adds
+   `StateDirectory=wazuh-mcp`, the only place the service may write
+   (`/var/lib/wazuh-mcp`, holding the token database).
+4. **nginx.** Add the `/authorize|token|register|revoke|login` location from
+   `deploy/nginx-mcp.conf` and reload.
+5. **Wazuh rule.** Add rule 100211 from `deploy/wazuh/local_rules.xml` and
+   restart the manager.
+
+```bash
+sudo cp /opt/wazuh-mcp/deploy/wazuh-mcp.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl restart wazuh-mcp
+sudo nginx -t && sudo systemctl reload nginx
+curl -s https://wazuh.matchbox.host/.well-known/oauth-authorization-server | python3 -m json.tool
+```
+
+The metadata should show `"issuer": "https://wazuh.matchbox.host"`. Then add
+the server in Claude as a custom connector, or in Claude Code
+(`claude mcp add --transport http wazuh https://wazuh.matchbox.host/mcp`)
+with no token: the client opens a browser for sign-in.
+
+Once every client has moved over, empty `WAZUH_AUTH_TOKENS` and restart.
+`journalctl -u wazuh-mcp` logs each sign-in with the user's email.
+
+**Revoke everyone** — stop the service, delete `/var/lib/wazuh-mcp/oauth.sqlite3*`,
+start it. Clients re-register and users sign in again.
 
 ## 7. Close the ports you no longer need
 

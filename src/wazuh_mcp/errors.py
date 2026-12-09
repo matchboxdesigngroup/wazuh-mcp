@@ -39,8 +39,12 @@ class NotFoundError(UpstreamError):
 class WriteDisabledError(WazuhMCPError):
     """A state-changing tool was called while write mode is disabled."""
 
-    def __init__(self, action: str):
+    def __init__(self, action: str, *, reason: str | None = None):
         super().__init__(
-            f"Refusing to {action}: this server is running read-only. "
-            "Set WAZUH_ALLOW_WRITE=true to enable state-changing tools."
+            f"Refusing to {action}: "
+            + (
+                reason
+                or "this server is running read-only. "
+                "Set WAZUH_ALLOW_WRITE=true to enable state-changing tools."
+            )
         )

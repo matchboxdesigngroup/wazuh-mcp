@@ -14,4 +14,17 @@
     <url type="pcre2">^/\.well-known/</url>
     <description>Ignore 4xx on OAuth discovery (/.well-known/) paths.</description>
   </rule>
+
+  <!--
+    OAuth protocol endpoints (WAZUH_AUTH_MODE=oauth). Clients legitimately get
+    400s here -- an expired code, a rotated refresh token -- and retry, which
+    would otherwise ban them. /login is deliberately NOT exempt: repeated
+    failures there are worth a 31151, and the app rate-limits it as well.
+    100211 must be unused locally; change it if not.
+  -->
+  <rule id="100211" level="0">
+    <if_sid>31101</if_sid>
+    <url type="pcre2">^/(authorize|token|register|revoke)(\?|$)</url>
+    <description>Ignore 4xx on OAuth protocol endpoints.</description>
+  </rule>
 </group>

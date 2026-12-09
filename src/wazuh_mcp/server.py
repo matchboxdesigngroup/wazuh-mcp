@@ -7,7 +7,7 @@ import sys
 
 from mcp.server.auth.handlers.metadata import ProtectedResourceMetadataHandler
 from mcp.server.auth.routes import cors_middleware
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.auth import ProtectedResourceMetadata
@@ -17,6 +17,10 @@ from starlette.routing import Route
 from .auth import StaticTokenVerifier
 from .config import Settings
 from .context import WazuhContext
+from .oauth.login import LoginFlow
+from .oauth.mailer import LogMailer, Mailer, SMTPMailer
+from .oauth.provider import SCOPE, MagicLinkOAuthProvider, OAuthPolicy
+from .oauth.store import OAuthStore
 from .tools import MODULES
 
 log = logging.getLogger("wazuh_mcp")
@@ -99,6 +103,44 @@ def _add_root_resource_metadata(server: MCPServer, settings: Settings) -> None:
     )
 
 
+def build_oauth(
+    settings: Settings, static_tokens: list[str], *, mailer: Mailer | None = None
+) -> tuple[MagicLinkOAuthProvider, LoginFlow]:
+    """The magic-link authorization server and its login pages."""
+    assert settings.public_url and settings.public_origin
+    policy = OAuthPolicy(
+        resource=settings.public_url,
+        issuer=settings.public_origin,
+        redirect_hosts=frozenset(settings.redirect_hosts),
+        access_ttl=settings.access_token_ttl,
+        refresh_ttl=settings.refresh_token_ttl,
+        login_ttl=max(900, settings.magic_link_ttl + 300),
+    )
+    fallback = (
+        StaticTokenVerifier(static_tokens, resource=settings.public_url)
+        if static_tokens else None
+    )
+    provider = MagicLinkOAuthProvider(OAuthStore(settings.oauth_db_path), policy,
+                                      fallback=fallback)
+    if mailer is None:
+        if settings.mail_backend == "log":
+            mailer = LogMailer()
+        else:
+            assert settings.smtp_host and settings.mail_from
+            mailer = SMTPMailer(
+                host=settings.smtp_host, port=settings.smtp_port, sender=settings.mail_from,
+                username=settings.smtp_user, password=settings.smtp_password,
+                security=settings.smtp_security,
+            )
+    flow = LoginFlow(
+        provider, mailer,
+        allowed_domains=settings.email_domains,
+        link_ttl=settings.magic_link_ttl,
+        secure_cookies=settings.public_origin.startswith("https://"),
+    )
+    return provider, flow
+
+
 def build_server(ctx: WazuhContext | None = None) -> tuple[MCPServer, WazuhContext]:
     """Construct the server and register all tools.
 
@@ -116,24 +158,48 @@ def build_server(ctx: WazuhContext | None = None) -> tuple[MCPServer, WazuhConte
     )
 
     kwargs: dict[str, object] = {}
+    login_flow = None
     if context.settings.transport == "http":
-        # Fails closed: no usable token means the server does not start.
+        # Fails closed: no usable credentials means the server does not start.
         tokens = context.settings.require_http_auth()
-        verifier = StaticTokenVerifier(tokens, resource=context.settings.public_url)
-        kwargs["token_verifier"] = verifier
-        # The SDK rejects a verifier without AuthSettings. No auth_server_provider
-        # is passed, so no OAuth endpoints are created — these URLs only feed the
-        # protected-resource metadata that a 401 points at. The SDK serves that
-        # metadata, unauthenticated, at /.well-known/oauth-protected-resource/<path>.
-        kwargs["auth"] = AuthSettings(
-            issuer_url=context.settings.effective_issuer_url,
-            resource_server_url=context.settings.public_url,
-        )
-        log.info(
-            "HTTP transport: %d token(s) accepted (%s), Host allowlist %s",
-            len(tokens), ", ".join(verifier.token_labels),
-            ", ".join(context.settings.host_allowlist),
-        )
+        if context.settings.auth_mode == "oauth":
+            provider, login_flow = build_oauth(context.settings, tokens)
+            kwargs["auth_server_provider"] = provider
+            # With a provider the SDK mounts the authorization server routes
+            # (/.well-known/oauth-authorization-server, /authorize, /token,
+            # /register, /revoke) and verifies bearer tokens through it.
+            kwargs["auth"] = AuthSettings(
+                issuer_url=context.settings.effective_issuer_url,
+                resource_server_url=context.settings.public_url,
+                client_registration_options=ClientRegistrationOptions(
+                    enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE],
+                ),
+                revocation_options=RevocationOptions(enabled=True),
+                required_scopes=[SCOPE],
+            )
+            log.info(
+                "HTTP transport: OAuth sign-in for %s, issuer %s, %d static token(s), "
+                "Host allowlist %s",
+                ", ".join("@" + d for d in context.settings.email_domains),
+                context.settings.effective_issuer_url, len(tokens),
+                ", ".join(context.settings.host_allowlist),
+            )
+        else:
+            verifier = StaticTokenVerifier(tokens, resource=context.settings.public_url)
+            kwargs["token_verifier"] = verifier
+            # The SDK rejects a verifier without AuthSettings. No auth_server_provider
+            # is passed, so no OAuth endpoints are created — these URLs only feed the
+            # protected-resource metadata that a 401 points at. The SDK serves that
+            # metadata, unauthenticated, at /.well-known/oauth-protected-resource/<path>.
+            kwargs["auth"] = AuthSettings(
+                issuer_url=context.settings.effective_issuer_url,
+                resource_server_url=context.settings.public_url,
+            )
+            log.info(
+                "HTTP transport: %d token(s) accepted (%s), Host allowlist %s",
+                len(tokens), ", ".join(verifier.token_labels),
+                ", ".join(context.settings.host_allowlist),
+            )
 
     server = MCPServer(
         name="wazuh",
@@ -145,6 +211,8 @@ def build_server(ctx: WazuhContext | None = None) -> tuple[MCPServer, WazuhConte
 
     if context.settings.transport == "http":
         _add_root_resource_metadata(server, context.settings)
+    if login_flow is not None:
+        server._custom_starlette_routes.extend(login_flow.routes())
 
     for module in MODULES:
         module.register(server, context)

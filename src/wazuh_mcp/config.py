@@ -56,12 +56,38 @@ class Settings(BaseSettings):
     #: in 401 responses and to derive the allowed Host header.
     public_url: str | None = None
     #: Issuer advertised as `authorization_servers` in the protected-resource
-    #: metadata. Defaults to `public_url`. Set it to an external OAuth server's
+    #: metadata. Defaults to `public_url` (static mode) or its origin (oauth). Set it to an external OAuth server's
     #: issuer URL if one is ever put in front of this resource.
     issuer_url: str | None = None
     #: Comma-separated bearer tokens accepted by the HTTP transport. Several
     #: may be listed so a token can be rotated without downtime.
     auth_tokens: str | None = None
+    #: `static`: shared bearer tokens only. `oauth`: this server is also an
+    #: OAuth 2.1 authorization server that signs users in with an emailed link;
+    #: WAZUH_AUTH_TOKENS, if set, stay valid as a break-glass path.
+    auth_mode: Literal["static", "oauth"] = "static"
+    #: Comma-separated email domains allowed to sign in (oauth mode).
+    allowed_email_domains: str | None = None
+    #: Comma-separated emails allowed to use write tools when WAZUH_ALLOW_WRITE
+    #: is on. Unset: every signed-in user may. Static tokens are unaffected.
+    write_users: str | None = None
+    #: SQLite file for clients, sign-ins and tokens (oauth mode).
+    oauth_db_path: str = "/var/lib/wazuh-mcp/oauth.sqlite3"
+    #: Comma-separated hosts an https redirect URI may point at. Loopback http
+    #: redirects (Claude Code, Claude Desktop, mcp-remote) are always allowed.
+    oauth_redirect_hosts: str = "claude.ai,claude.com"
+    access_token_ttl: int = Field(default=3600, ge=60, le=86400)
+    refresh_token_ttl: int = Field(default=30 * 86400, ge=3600, le=365 * 86400)
+    magic_link_ttl: int = Field(default=600, ge=60, le=3600)
+    #: `smtp` sends the link; `log` writes it to the log (development only).
+    mail_backend: Literal["smtp", "log"] = "smtp"
+    mail_from: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+
     #: Comma-separated Host values to accept, for DNS-rebinding protection.
     #: Derived from public_url when unset.
     allowed_hosts: str | None = None
@@ -117,7 +143,31 @@ class Settings(BaseSettings):
 
     @property
     def effective_issuer_url(self) -> str | None:
+        if self.auth_mode == "oauth":
+            # The SDK mounts /authorize, /token etc. at the root, so the issuer
+            # is the origin, not the /mcp resource URL.
+            return self.public_origin
         return self.issuer_url or self.public_url
+
+    @property
+    def public_origin(self) -> str | None:
+        """scheme://host[:port] of public_url: where the OAuth endpoints live."""
+        if not self.public_url:
+            return None
+        parsed = urlparse(self.public_url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    @property
+    def email_domains(self) -> list[str]:
+        return _split(self.allowed_email_domains, lower=True)
+
+    @property
+    def write_user_list(self) -> list[str]:
+        return _split(self.write_users, lower=True)
+
+    @property
+    def redirect_hosts(self) -> list[str]:
+        return _split(self.oauth_redirect_hosts, lower=True)
 
     @property
     def tokens(self) -> list[str]:
@@ -152,7 +202,9 @@ class Settings(BaseSettings):
         absent or weak one is a configuration error rather than a warning.
         """
         tokens = self.tokens
-        if not tokens:
+        if self.auth_mode == "oauth":
+            self._require_oauth()
+        if not tokens and self.auth_mode == "static":
             raise ConfigError(
                 "Refusing to start the HTTP transport without authentication. "
                 "Set WAZUH_AUTH_TOKENS to one or more secrets (comma-separated "
@@ -177,6 +229,32 @@ class Settings(BaseSettings):
             )
         return tokens
 
+    def _require_oauth(self) -> None:
+        """Checks for the OAuth mode, which also has to be safe to expose."""
+        if not self.public_url:
+            raise ConfigError(
+                "WAZUH_PUBLIC_URL is required for WAZUH_AUTH_MODE=oauth, e.g. "
+                "https://wazuh.example.com/mcp."
+            )
+        if not self.email_domains:
+            raise ConfigError(
+                "WAZUH_AUTH_MODE=oauth needs WAZUH_ALLOWED_EMAIL_DOMAINS, e.g. "
+                "example.com. Without it anyone with an inbox could sign in."
+            )
+        if self.issuer_url and self.issuer_url != self.public_origin:
+            raise ConfigError(
+                f"In oauth mode this server is the issuer, so WAZUH_ISSUER_URL must be "
+                f"unset or {self.public_origin} (the origin of WAZUH_PUBLIC_URL)."
+            )
+        if self.mail_backend == "smtp":
+            missing = [n for n, v in (("WAZUH_SMTP_HOST", self.smtp_host),
+                                      ("WAZUH_MAIL_FROM", self.mail_from)) if not v]
+            if missing:
+                raise ConfigError(
+                    "WAZUH_AUTH_MODE=oauth sends sign-in links by email. Missing: "
+                    + ", ".join(missing)
+                )
+
     def warnings(self) -> list[str]:
         out: list[str] = []
         if not self.verify_ssl and not self.ca_bundle:
@@ -191,6 +269,16 @@ class Settings(BaseSettings):
                 "Bind 127.0.0.1 and let the proxy terminate TLS unless you have "
                 "a reason not to — a bearer token sent over plain HTTP is "
                 "transmitted in clear text."
+            )
+        if self.auth_mode == "oauth" and self.mail_backend == "log":
+            out.append(
+                "WAZUH_MAIL_BACKEND=log: sign-in links are written to the log instead "
+                "of emailed, so anyone who can read the log can sign in. Development only."
+            )
+        if self.auth_mode == "oauth" and self.tokens:
+            out.append(
+                f"{len(self.tokens)} static token(s) remain valid alongside OAuth. "
+                "Unset WAZUH_AUTH_TOKENS once every client signs in with OAuth."
             )
         if self.allow_write:
             out.append(
@@ -248,6 +336,13 @@ class ManagerCreds:
 
 class IndexerCreds(ManagerCreds):
     __slots__ = ()
+
+
+def _split(value: str | None, *, lower: bool = False) -> list[str]:
+    if not value:
+        return []
+    items = [v.strip() for v in value.split(",") if v.strip()]
+    return [v.lower() for v in items] if lower else items
 
 
 def load_settings() -> Settings:
